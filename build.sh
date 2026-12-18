@@ -13,6 +13,7 @@ swiftc -parse-as-library \
   -sdk "$SDK_PATH" \
   -framework IOBluetooth \
   -framework CoreBluetooth \
+  -framework CoreAudio \
   -framework ServiceManagement \
   -framework AppKit \
   -framework SwiftUI \
