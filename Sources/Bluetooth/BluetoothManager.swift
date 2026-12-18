@@ -2,6 +2,7 @@ import Foundation
 @preconcurrency import IOBluetooth
 @preconcurrency import CoreBluetooth
 import Combine
+import CoreAudio
 
 @Observable
 @MainActor
@@ -377,13 +378,85 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
 
         if liveLinkFailures == connectRetryCount,
            lastLinkReset.map({ Date().timeIntervalSince($0) >= linkResetInterval }) ?? true {
-            resetStuckLink(device: device, model: model)
-            return
+            if canResetLinkWithoutInterruptingAudio() {
+                resetStuckLink(device: device, model: model)
+                return
+            }
+            DiagnosticsLog.shared.log("Bluetooth link reset deferred: audio route in use or unknown")
         }
 
         // All retries exhausted — surface the error (unless silent/auto-connect).
         failConnect(String(
             localized: "Couldn't connect after multiple tries. Make sure the earbuds aren't connected to another device, then try again."))
+    }
+
+    /// Core Audio and IOBluetooth do not share a reliable public device ID.
+    /// Protect all Bluetooth audio routes, including app-specific playback.
+    private func canResetLinkWithoutInterruptingAudio() -> Bool {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        let stride = UInt32(MemoryLayout<AudioDeviceID>.stride)
+        guard AudioObjectGetPropertyDataSize(system, &devicesAddress, 0, nil, &size) == noErr,
+              size > 0, size % stride == 0 else { return false }
+        var devices = [AudioDeviceID](repeating: 0, count: Int(size / stride))
+        let result = devices.withUnsafeMutableBytes { buffer in
+            guard let storage = buffer.baseAddress else { return kAudioHardwareUnspecifiedError }
+            return AudioObjectGetPropertyData(system, &devicesAddress, 0, nil, &size, storage)
+        }
+        guard result == noErr, size > 0 else { return false }
+
+        let outputSelectors = [
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioHardwarePropertyDefaultSystemOutputDevice
+        ]
+        for selector in outputSelectors {
+            guard let output = audioProperty(selector, on: system),
+                  let transport = audioProperty(kAudioDevicePropertyTransportType, on: output)
+            else { return false }
+            switch transport {
+            case kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeUSB,
+                 kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort,
+                 kAudioDeviceTransportTypePCI:
+                break
+            default:
+                // A virtual or aggregate route may conceal Bluetooth output.
+                return false
+            }
+        }
+
+        for device in devices.prefix(Int(size / stride)) {
+            guard let transport = audioProperty(kAudioDevicePropertyTransportType, on: device)
+            else { return false }
+            switch transport {
+            case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+                 kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeVirtual:
+                guard audioProperty(kAudioDevicePropertyDeviceIsRunningSomewhere, on: device) == 0
+                else { return false }
+            default:
+                break
+            }
+        }
+        return true
+    }
+
+    private func audioProperty(
+        _ selector: AudioObjectPropertySelector, on object: AudioObjectID
+    ) -> UInt32? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr
+        else { return nil }
+        return value
     }
 
     /// Drops the baseband link and dials the buds again — see `attemptSawLiveLink`.
@@ -900,11 +973,17 @@ final class BluetoothManager: NSObject, @unchecked Sendable {
         // bind to the main run loop. The init status is unreliable on macOS, so
         // success is confirmed via `rfcommChannelOpenComplete` or by polling
         // `isOpen` below.
-        _ = device.device.openRFCOMMChannelAsync(
+        let result = device.device.openRFCOMMChannelAsync(
             &channel,
             withChannelID: channelId,
             delegate: self
         )
+        DiagnosticsLog.shared.log(String(
+            format: "openRFCOMMChannelAsync returned 0x%08x", UInt32(bitPattern: result)))
+        guard let channel else {
+            handleConnectFailure(device: device, model: model)
+            return
+        }
         self.rfcommChannel = channel
         self.connectedDevice = device.device
 
@@ -1432,8 +1511,8 @@ extension BluetoothManager: IOBluetoothRFCOMMChannelDelegate {
     ) {
         Task { @MainActor in
             // The status is unreliable on macOS, so trust isOpen() too.
-            if error == kIOReturnSuccess || rfcommChannel?.isOpen() == true {
-                self.rfcommChannel = rfcommChannel
+            guard let rfcommChannel, self.rfcommChannel === rfcommChannel else { return }
+            if error == kIOReturnSuccess || rfcommChannel.isOpen() {
                 self.markConnected()
             }
             // On a genuine failure, the isOpen poll/timeout in connectViaRFCOMM
@@ -1448,13 +1527,15 @@ extension BluetoothManager: IOBluetoothRFCOMMChannelDelegate {
     ) {
         let receivedData = Data(bytes: dataPointer, count: dataLength)
         Task { @MainActor in
+            guard let rfcommChannel, self.rfcommChannel === rfcommChannel else { return }
             self.handleReceivedData(receivedData)
         }
     }
 
     nonisolated func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
-        DiagnosticsLog.shared.log("rfcomm channel closed")
         Task { @MainActor in
+            guard let rfcommChannel, self.rfcommChannel === rfcommChannel else { return }
+            DiagnosticsLog.shared.log("rfcomm channel closed")
             self.isConnected = false
             self.rfcommChannel = nil
             self.preferFreshSDP = true
